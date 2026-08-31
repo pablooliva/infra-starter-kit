@@ -1,0 +1,257 @@
+# monitoring/prometheus/alerts.yml — baseline alert rules.
+#
+# Philosophy: every rule here should be one you would actually get out of bed
+# for, or one that prevents a slow-motion outage (disk, cert expiry, stale
+# backups). Add app-specific rules at the bottom; delete what does not apply.
+#
+# ⚠️ Verify each rule matches real series before trusting it. An alert whose
+# expression references a metric that does not exist produces NO series and
+# therefore NEVER FIRES — it looks configured and is silently dead. Check with:
+#   curl -s 'http://127.0.0.1:9090/api/v1/query?query=<metric_name>' | jq '.data.result | length'
+# A result of 0 means the alert cannot fire.
+
+groups:
+  - name: service_health
+    rules:
+      - alert: ServiceDown
+        expr: up == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Service {{ $labels.job }} is down"
+          description: "{{ $labels.instance }} has been unreachable for >2 minutes."
+
+      # Traffic-independent liveness — fires even at 3am with zero users.
+      - alert: AppProbeFailing
+        expr: probe_success{job="app-blackbox"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Application health probe failing"
+          description: "Blackbox probe of {{ $labels.instance }} has failed for >2 minutes."
+
+      # Crash-loop detection. A service that restarts continuously can look
+      # "up" to a 30s scrape between restarts.
+      - alert: ContainerRestartLoop
+        expr: changes(container_start_time_seconds{id=~"/system.slice/docker-.*"}[10m]) > 3
+        labels: { severity: critical }
+        annotations:
+          summary: "Container restart loop detected"
+          description: "{{ $labels.id }} restarted >3 times in 10 minutes."
+
+  - name: resource_alerts
+    rules:
+      - alert: DiskSpaceWarning
+        expr: (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) * 100 > 80
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Disk usage >80%"
+          description: "Root filesystem is {{ $value | printf \"%.1f\" }}% full."
+
+      - alert: DiskSpaceCritical
+        expr: (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) * 100 > 90
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Disk usage >90%"
+          description: "Root filesystem is {{ $value | printf \"%.1f\" }}% full. Immediate action required."
+
+      # Three non-obvious choices in this expression:
+      #  1. id=~"/system.slice/docker-.*" restricts to Docker containers.
+      #     Without it the alert spams on systemd service cgroups, because
+      #     cAdvisor without the docker.sock mount emits no `name` label.
+      #  2. `> 0` on the denominator drops containers with NO memory limit —
+      #     cAdvisor reports limit=0 for those, which yields +Inf% and fires
+      #     spuriously forever.
+      #  3. working_set, not usage_bytes: usage includes reclaimable page
+      #     cache (e.g. Prometheus mmap'ing its TSDB) which the kernel drops
+      #     before any OOM. working_set is what the OOM killer evaluates.
+      - alert: ContainerMemoryHigh
+        expr: container_memory_working_set_bytes{id=~"/system.slice/docker-.*"} / (container_spec_memory_limit_bytes{id=~"/system.slice/docker-.*"} > 0) * 100 > 85
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Container memory >85% of limit"
+          description: "{{ $labels.id }} is at {{ $value | printf \"%.1f\" }}% of its memory limit."
+
+      - alert: HostMemoryHigh
+        expr: (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 > 90
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Host memory usage >90%"
+
+      # Inode exhaustion — INVISIBLE to the byte-based DiskSpace alerts above.
+      # A filesystem can be 40% full by bytes and still fail every write with
+      # ENOSPC because it is out of inodes. Docker hosts are prone to it: image
+      # layers, log fragments and many-small-file backup trees burn inodes far
+      # faster than bytes. The symptom presents as random service failure, not
+      # "disk full", so without this it is a long debugging session.
+      - alert: InodeExhaustionWarning
+        expr: (1 - node_filesystem_files_free{mountpoint="/"} / node_filesystem_files{mountpoint="/"}) * 100 > 85
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Inode usage >85% on /"
+          description: "{{ $value | printf \"%.1f\" }}% of inodes used — writes will fail with ENOSPC while df still shows free bytes."
+
+      # The kernel OOM killer fired. ContainerMemoryHigh warns on approach but
+      # deliberately filters out containers with NO memory limit (its `> 0`
+      # denominator guard), so it structurally cannot see those being killed.
+      - alert: HostOOMKill
+        expr: increase(node_vmstat_oom_kill[10m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Kernel OOM killer fired"
+          description: "{{ $value | printf \"%.0f\" }} OOM kill(s) in 10m. Identify the victim: sudo dmesg -T | grep -i 'killed process'"
+
+  - name: application_alerts
+    rules:
+      # Requires the app to expose http_requests_total{status=...}.
+      - alert: HighErrorRate
+        expr: rate(http_requests_total{status=~"5.."}[5m]) / rate(http_requests_total[5m]) * 100 > 5
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "5xx error rate >5%"
+
+  - name: backup_alerts
+    rules:
+      # ⚠️ THIS RULE ONLY WORKS IF THE TEXTFILE COLLECTOR IS WIRED UP.
+      # It needs BOTH halves, or it silently never fires:
+      #   1. node-exporter started with --collector.textfile.directory=/host/textfile
+      #      and that directory bind-mounted (see app/docker-compose.prod.yml).
+      #   2. Each backup script writing a .prom file there on success
+      #      (see backups/lib/metrics.sh).
+      # Verify after deploy — a zero-result query means a dead alert:
+      #   curl -s 'http://127.0.0.1:9090/api/v1/query?query=backup_last_success_timestamp' | jq '.data.result|length'
+      # 90000s = 25h, i.e. one missed daily run plus an hour of slack.
+      - alert: BackupStale
+        expr: time() - backup_last_success_timestamp > 90000
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Backup for {{ $labels.type }} is stale"
+          description: "Last successful {{ $labels.type }} backup was {{ $value | humanizeDuration }} ago (threshold 25h)."
+
+      # Catches the other failure mode: the metric disappearing entirely
+      # (script deleted, textfile dir unmounted). `absent()` fires when the
+      # series does not exist at all — the blind spot BackupStale cannot see.
+      - alert: BackupMetricMissing
+        expr: absent(backup_last_success_timestamp)
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "Backup freshness metric is missing entirely"
+          description: "No backup_last_success_timestamp series exists. The textfile collector or the backup scripts' metric write is broken — backups may be silently unmonitored."
+
+  - name: tls_alerts
+    rules:
+      # Caddy renews at ~30 days remaining. Firing at 14 means renewal has had
+      # two weeks to succeed and hasn't — that is a real problem, not noise.
+      - alert: TLSCertExpirySoon
+        expr: probe_ssl_earliest_cert_expiry{job="blackbox-tls"} - time() < 14 * 24 * 3600
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "TLS certificate for {{ $labels.instance }} expires in <14 days"
+          description: "Automatic renewal appears to be failing. Check: docker logs caddy"
+
+  # -----------------------------------------------------------------------
+  # AI-application specific. Delete if not applicable.
+  # -----------------------------------------------------------------------
+  - name: ai_alerts
+    rules:
+      # A guardrail (PII filter, moderation, safety classifier) that sits in
+      # the request path. Alert on the breaker tripping...
+      - alert: GuardrailCircuitBreakerOpen
+        expr: app_guardrail_circuit_breaker_state == 1
+        for: 0m
+        labels: { severity: critical }
+        annotations:
+          summary: "Guardrail circuit breaker is OPEN"
+          description: "Requests are bypassing (fail-open) or being blocked (fail-closed). Decide which mode you are in BEFORE this fires — see docs/runbooks/guardrail-override.md."
+
+      # ...AND on the guardrail service itself being unreachable. These are
+      # different failures: the breaker only trips once live traffic hits a
+      # dead dependency. The probe does not wait for a user.
+      - alert: GuardrailServiceDown
+        expr: probe_success{job="guardrail-blackbox"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Guardrail service is unreachable"
+
+      # Denial-of-wallet / runaway agent detection. LLM calls cost real money
+      # per token, so an unbounded retry loop is a financial incident, not just
+      # a performance one. Pair with provider-side budget alerts (Azure Budget,
+      # AWS Budgets) at 50/75/90% — those catch what your own metrics miss.
+      - alert: LLMSpendRateAnomaly
+        expr: rate(app_llm_tokens_total[15m]) > 3 * rate(app_llm_tokens_total[24h] offset 1d)
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "Token consumption 3x above the 24h baseline"
+          description: "Possible runaway agent loop, abuse, or a prompt regression."
+
+      - alert: AdminEndpointAbuse
+        expr: rate(http_requests_total{handler=~"/api/admin/.*"}[1m]) * 60 > 60
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: ">60 req/min against admin endpoints"
+
+  # ---------------------------------------------------------------------------
+  # Health of the monitoring pipeline itself.
+  #
+  # Every other rule here assumes Prometheus is evaluating and Alertmanager is
+  # delivering. When that assumption breaks, the whole system fails SILENTLY:
+  # nothing fires, dashboards look fine, and the first signal is a user
+  # complaint. These rules plus backups/monitoring-watchdog.sh (which posts to
+  # the webhook DIRECTLY, bypassing Alertmanager) are what cover the gap.
+  # ---------------------------------------------------------------------------
+  - name: monitoring_self_health
+    rules:
+      # Dead-man's switch — deliberately ALWAYS FIRING.
+      #
+      # Every other alert proves something is wrong; this one proves the
+      # pipeline is alive, and its ABSENCE is the signal. Route it to an
+      # EXTERNAL heartbeat monitor (healthchecks.io, Better Stack, a cron
+      # elsewhere) that raises an incident when pings stop. That is the only
+      # mechanism that detects "Prometheus died" from outside the failure
+      # domain — a monitor living on the host it monitors tells you nothing.
+      #
+      # ⚠️ Requires the alertname=Watchdog route in alertmanager.yml, or this
+      # becomes permanent noise that trains everyone to mute the channel.
+      - alert: Watchdog
+        expr: vector(1)
+        labels: { severity: none }
+        annotations:
+          summary: "Alerting pipeline heartbeat (always firing — by design)"
+
+      # Alertmanager accepts alerts but cannot deliver them (webhook rotated,
+      # workflow deleted, egress blocked). Rules keep firing; nobody hears them.
+      - alert: AlertmanagerNotificationsFailing
+        expr: rate(alertmanager_notifications_failed_total[5m]) > 0
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "Alertmanager is failing to deliver notifications"
+          description: "Integration {{ $labels.integration }} failing >10m. Alerts fire but are not delivered."
+
+      # A bad config edit was reloaded. Prometheus keeps serving the LAST GOOD
+      # config, so this fails quietly — your new rules simply never take effect.
+      - alert: PrometheusConfigReloadFailed
+        expr: prometheus_config_last_reload_successful == 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Prometheus config reload FAILED — recent edits are NOT active"
+
+      - alert: PrometheusRuleEvaluationFailures
+        expr: increase(prometheus_rule_evaluation_failures_total[10m]) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Prometheus rule evaluations are failing"

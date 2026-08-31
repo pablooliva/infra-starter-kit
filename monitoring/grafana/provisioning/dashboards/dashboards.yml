@@ -1,0 +1,36 @@
+# Tells Grafana where to find dashboard JSON.
+#
+# ⚠️ THE OVERLAPPING-PATH TRAP. The `file` provider ALWAYS recurses into
+# subdirectories — `foldersFromFilesStructure` controls folder MAPPING, not
+# recursion. If two providers' paths overlap (e.g. one at `dashboards/` and one
+# at `dashboards/team-b/`), both end up claiming the same dashboard UIDs.
+# Grafana's reaction is to revoke DB write permission from BOTH providers,
+# which SILENTLY BLOCKS ALL DASHBOARD UPDATES — no error in the UI, your
+# provisioned JSON just stops taking effect.
+#
+# Rule: every provider gets its own DISJOINT leaf directory. Never point one
+# at a parent of another. Changing a path requires a Grafana restart.
+apiVersion: 1
+
+providers:
+  - name: main-dashboards
+    orgId: 1
+    folder: ''
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    # true = operators may tweak in the UI during incident triage; on restart
+    # the on-disk JSON wins again. Set false where the JSON must be immutable.
+    allowUiUpdates: true
+    options:
+      path: /etc/grafana/provisioning/dashboards/main
+      foldersFromFilesStructure: false
+
+  # Example second provider — note the DISJOINT leaf path.
+  # - name: team-b-dashboards
+  #   orgId: 1
+  #   folder: Team B
+  #   type: file
+  #   allowUiUpdates: false
+  #   options:
+  #     path: /etc/grafana/provisioning/dashboards/team-b

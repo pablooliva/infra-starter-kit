@@ -1,0 +1,5 @@
+# Intentional no-op. Default target of the Caddyfile's trailing
+# `import {$EDGE_EXTRA_SITES:/etc/caddy/sites/none.caddy}`.
+#
+# Must contain at least this comment: Caddy warns "Import file is empty" on a
+# truly empty file, which pollutes the logs on every reload.

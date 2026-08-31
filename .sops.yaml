@@ -1,0 +1,19 @@
+# SOPS config — files matching the rules are encrypted to the age recipients.
+#
+# Generate a key:  age-keygen -o age.key   (keep age.key OFF git!)
+# Put the PUBLIC key (age1...) below; the PRIVATE key goes on the host at
+# ~/.config/sops/age/keys.txt (chmod 600) and in the team password manager.
+#
+# ⚠️ LIST ONE RECIPIENT PER PERSON AND ONE PER HOST — not a single shared key.
+# With one shared recipient you cannot revoke an individual: you must re-key
+# every secret and rotate the key everyone holds. With per-person recipients,
+# removing someone is "delete their line, run `sops updatekeys` on each file".
+#
+# Re-key all files after editing this list:
+#   for f in secrets/*.sops.env; do sops updatekeys -y "$f"; done
+creation_rules:
+  - path_regex: (\.sops\.(ya?ml|env|json)$|^secrets/)
+    age: >-
+      age1REPLACE_WITH_ALICE_PUBLIC_KEY,
+      age1REPLACE_WITH_BOB_PUBLIC_KEY,
+      age1REPLACE_WITH_PROD_HOST_PUBLIC_KEY

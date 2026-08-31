@@ -1,0 +1,34 @@
+# app/docker-compose.yml — base service definitions (dev-friendly).
+# Production overrides live in docker-compose.prod.yml. Deploy with ../prod.sh,
+# which merges both and points at .env.prod.
+name: app
+
+services:
+  app:
+    image: ghcr.io/example/app:1.2.3   # ALWAYS pin a release tag, never :latest
+    container_name: app
+    restart: unless-stopped
+    env_file: .env
+    expose:
+      - "8080"          # `expose`, not `ports` — the edge reaches it by name
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [default, caddy_net]
+
+  postgres:
+    image: postgres:16.4-alpine
+    container_name: app-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER not set}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD not set}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB not set}
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    networks: [default]
+
+networks:
+  default:
+  caddy_net:
+    external: true

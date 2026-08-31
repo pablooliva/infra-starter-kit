@@ -1,0 +1,134 @@
+---
+- name: Install base security packages
+  ansible.builtin.apt:
+    name: [fail2ban, unattended-upgrades, chrony, needrestart]
+    state: present
+    update_cache: true
+
+- name: Create admin primary groups (gid = uid, off the service-uid range)
+  ansible.builtin.group:
+    name: "{{ item.name }}"
+    gid: "{{ item.uid }}"
+  loop: "{{ admin_users }}"
+
+- name: Create admin users (sudo)
+  ansible.builtin.user:
+    name: "{{ item.name }}"
+    uid: "{{ item.uid }}"
+    group: "{{ item.name }}"
+    groups: [sudo]
+    shell: /bin/bash
+    create_home: true
+  loop: "{{ admin_users }}"
+
+- name: Install admin SSH public keys (key-only login)
+  ansible.posix.authorized_key:
+    user: "{{ item.name }}"
+    key: "{{ item.key }}"
+    exclusive: true
+  loop: "{{ admin_users }}"
+
+- name: Create container service-identity groups (gid = uid)
+  ansible.builtin.group:
+    name: "{{ item.name }}"
+    gid: "{{ item.uid }}"
+  loop: "{{ service_users }}"
+
+- name: Create container service-identity users (no login, locked, no home)
+  ansible.builtin.user:
+    name: "{{ item.name }}"
+    uid: "{{ item.uid }}"
+    group: "{{ item.name }}"
+    shell: /usr/sbin/nologin
+    create_home: false
+    home: /nonexistent
+    password_lock: true
+    comment: "{{ item.comment }}"
+  loop: "{{ service_users }}"
+
+# GUARD: refuse to write an sshd drop-in that would lock everyone out.
+# AllowUsers is built from admin_users + root; if admin_users is empty and
+# something later removes root access, there is no way back in.
+- name: Guard — refuse SSH hardening with no admin users defined
+  ansible.builtin.assert:
+    that:
+      - admin_users | length > 0
+    fail_msg: >-
+      admin_users is empty. Applying the sshd drop-in now would write
+      'AllowUsers root' + 'PasswordAuthentication no' with no named admin
+      able to log in. Define admin_users (with working public keys) first,
+      verify key login, THEN re-run.
+
+- name: Harden SSH daemon
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/10-hardening.conf
+    mode: "0644"
+    validate: /usr/sbin/sshd -t -f %s
+    content: |
+      Port {{ ssh_port }}
+      PermitRootLogin {{ permit_root_login }}
+      PasswordAuthentication {{ 'yes' if allow_password_auth else 'no' }}
+      KbdInteractiveAuthentication no
+      PubkeyAuthentication yes
+      X11Forwarding no
+      ClientAliveInterval 300
+      ClientAliveCountMax 2
+      AllowUsers {{ ((admin_users | map(attribute='name') | list) + ['root']) | join(' ') }}
+  notify: restart ssh
+
+- name: Enable unattended security upgrades
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    mode: "0644"
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+      APT::Periodic::AutocleanInterval "{{ 7 if unattended_upgrades_autoclean else 0 }}";
+  when: unattended_upgrades_enabled
+
+- name: Configure unattended-upgrades reboot policy
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/51unattended-upgrades-reboot
+    mode: "0644"
+    content: |
+      Unattended-Upgrade::Automatic-Reboot "{{ 'true' if unattended_upgrades_auto_reboot else 'false' }}";
+      Unattended-Upgrade::Automatic-Reboot-WithUsers "false";
+      Unattended-Upgrade::Automatic-Reboot-Time "{{ unattended_upgrades_reboot_time }}";
+      Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+      Unattended-Upgrade::Remove-Unused-Dependencies "true";
+  when: unattended_upgrades_enabled
+
+- name: Configure fail2ban sshd jail
+  ansible.builtin.copy:
+    dest: /etc/fail2ban/jail.local
+    mode: "0644"
+    content: |
+      [DEFAULT]
+      ignoreip = 127.0.0.1/8 ::1
+      backend = systemd
+      bantime.increment = {{ 'true' if fail2ban_persistent_bans else 'false' }}
+      bantime.maxtime = 1w
+
+      [sshd]
+      enabled  = true
+      port     = {{ ssh_port }}
+      maxretry = {{ fail2ban_ssh_maxretry }}
+      findtime = {{ fail2ban_ssh_findtime }}
+      bantime  = {{ fail2ban_ssh_bantime }}
+  notify: restart fail2ban
+  when: fail2ban_enabled
+
+- name: Enable + start fail2ban
+  ansible.builtin.service:
+    name: fail2ban
+    state: started
+    enabled: true
+  when: fail2ban_enabled
+
+- name: Sysctl network/kernel hardening
+  ansible.posix.sysctl:
+    name: "{{ item.k }}"
+    value: "{{ item.v }}"
+    sysctl_set: true
+    reload: true
+  loop: "{{ sysctl_hardening }}"

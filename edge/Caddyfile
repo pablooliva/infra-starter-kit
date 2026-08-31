@@ -1,0 +1,118 @@
+# Caddyfile — the single HTTPS edge for this host.
+#
+# This file is AUTHORITATIVE and version-controlled; the container mounts it
+# read-only. Secrets are never inlined — hashes come from env vars supplied by
+# caddy.env (see caddy.env.example), which is produced from SOPS.
+#
+# Reload after edits (never `docker compose down` casually — ACME state):
+#   docker exec caddy caddy validate --config /etc/caddy/Caddyfile
+#   docker exec caddy caddy reload   --config /etc/caddy/Caddyfile
+#
+# Caddy obtains and renews Let's Encrypt certificates automatically for every
+# site address below, as soon as DNS points at this host. Renewal happens at
+# ~30 days remaining; the blackbox TLS probe in monitoring/ alerts at 14 days
+# as a safety net in case renewal is silently failing.
+
+# ---------------------------------------------------------------------------
+# Reusable snippets
+# ---------------------------------------------------------------------------
+
+# Basic auth for internal tools. Generate a hash with:
+#   docker run --rm caddy:2-alpine caddy hash-password
+(auth) {
+    basicauth {
+        admin {$ADMIN_HASH}
+    }
+}
+
+# Forward the real client identity to the upstream. The app MUST be configured
+# with the matching trusted-proxy hop count (e.g. Express TRUST_PROXY=1).
+# Getting this wrong silently breaks BOTH rate limiting (every request looks
+# like it comes from the proxy) and secure-cookie detection.
+(proxy_headers) {
+    header_up Host {host}
+    header_up X-Real-IP {remote_host}
+    header_up X-Forwarded-For {remote_host}
+    header_up X-Forwarded-Proto {scheme}
+}
+
+(security_headers) {
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        # Tighten per app. object-src none + base-uri self are cheap wins.
+        # frame-ancestors 'self' by default; widen ONLY for a real embedding
+        # need (e.g. a Microsoft Teams tab), and list exact hosts:
+        #   frame-ancestors 'self' https://teams.microsoft.com https://*.teams.microsoft.com
+        Content-Security-Policy "frame-ancestors 'self'; object-src 'none'; base-uri 'self'"
+        # Do not advertise the server
+        -Server
+    }
+}
+
+# Many app frameworks call the equivalent of `app.use(cors())` unconditionally
+# and answer with `Access-Control-Allow-Origin: *`. If your SPA and API are
+# same-origin you do not need CORS at all — strip it at the edge rather than
+# patching upstream code.
+(strip_cors) {
+    header {
+        -Access-Control-Allow-Origin
+        -Access-Control-Allow-Methods
+        -Access-Control-Allow-Headers
+        -Access-Control-Allow-Credentials
+        -Access-Control-Expose-Headers
+        -Access-Control-Max-Age
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Sites
+# ---------------------------------------------------------------------------
+
+# Primary application. Note the app container publishes NO host port — Caddy
+# reaches it by container name over the shared caddy_net network.
+app.example.com {
+    import security_headers
+    import strip_cors
+
+    handle {
+        reverse_proxy app:8080 {
+            import proxy_headers
+        }
+    }
+}
+
+# Canonical-domain redirect. Pick ONE canonical hostname and 301 the rest;
+# multiple live hostnames for one app breaks OAuth redirect URIs and cookies.
+www.example.com {
+    redir https://app.example.com{uri} permanent
+}
+
+# Internal tool behind basic auth (Grafana ships its own login, so it is
+# deliberately NOT wrapped in `import auth` — double auth just annoys people).
+grafana.example.com {
+    import security_headers
+    reverse_proxy grafana:3000 {
+        import proxy_headers
+    }
+}
+
+# Example of an internal-only tool that DOES want edge auth.
+admin-tool.example.com {
+    import auth
+    import security_headers
+    reverse_proxy admin-tool:8000 {
+        import proxy_headers
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Per-host extra sites, env-gated.
+#
+# Site blocks above run on EVERY host that runs this edge. For a site that
+# should exist on ONE host only (a staging instance, say), put the block in
+# sites/ (committed, reviewable) and set EDGE_EXTRA_SITES in that host's
+# gitignored caddy.env. Unset => imports the no-op sites/none.caddy.
+# ---------------------------------------------------------------------------
+import {$EDGE_EXTRA_SITES:/etc/caddy/sites/none.caddy}

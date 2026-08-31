@@ -1,0 +1,36 @@
+# --- plaintext secrets: never commit ------------------------------------
+.env
+.env.prod
+.env.*.local
+*.env
+!*.env.example
+!.env.prod.template
+*.decrypted
+edge/caddy.env
+monitoring/alertmanager/secrets/*
+!monitoring/alertmanager/secrets/.gitkeep
+
+# --- age / SOPS private keys --------------------------------------------
+*.agekey
+*.age.key
+keys.txt
+age.key
+
+# --- ansible -------------------------------------------------------------
+ansible/inventory.ini
+*.retry
+__pycache__/
+.venv/
+
+# --- runtime data + backups ---------------------------------------------
+data/
+backups/*.log
+backups/artifacts/
+
+# --- editor / OS ---------------------------------------------------------
+.DS_Store
+.vscode/
+.idea/
+
+# --- local agent / tooling state ----------------------------------------
+.claude/

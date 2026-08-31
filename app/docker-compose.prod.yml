@@ -1,0 +1,125 @@
+# app/docker-compose.prod.yml — production overrides.
+#
+# Merged AFTER the base file by prod.sh, so these values win. Anything that
+# must REPLACE (not extend) a base list uses `!override` — without it Compose
+# MERGES lists, and dev volumes/ports leak into production.
+name: app
+
+services:
+  app:
+    # --- runtime hardening -------------------------------------------------
+    # Pin the user LITERALLY, never `${UID}:${GID}`. A deploy wrapper run as
+    # root exports UID=0, which silently turns "non-root" back into root.
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true            # drop if the app writes outside tmpfs/volumes
+    tmpfs:
+      - /tmp
+    # ⚠️ HARD PREREQUISITE: cap_drop ALL strips CAP_DAC_OVERRIDE, so the
+    # container can only touch files it actually OWNS. Every bind-mounted host
+    # path must be chowned to 1000:1000 BEFORE the first `up`, or the service
+    # EACCES crash-loops on boot. See ../docs/runbooks/host-bringup.md.
+
+    # --- no host ports -----------------------------------------------------
+    # Replace, don't merge: guarantees no dev port mapping survives into prod.
+    ports: !override []
+
+    # --- health ------------------------------------------------------------
+    # Use a probe the IMAGE can actually run. Many slim images have no curl;
+    # some have neither curl nor wget (then use the runtime: python -c ... ,
+    # node -e ...). Prefer 127.0.0.1 over localhost to dodge IPv6 resolution.
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+    # --- limits ------------------------------------------------------------
+    # VERIFY these with `docker stats` — depending on the cgroup driver,
+    # deploy.resources.limits can be silently ignored.
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: "2.0"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  postgres:
+    user: "999:999"            # postgres image's built-in uid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports: !override []        # DB is reachable only on the docker network;
+                               # admin access via `ssh -L 5432:localhost:5432`
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "0.5"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Host metrics. Kept in the APP stack (not monitoring) because it needs
+  # host namespaces; the monitoring stack scrapes it across the shared network.
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    container_name: node-exporter
+    restart: unless-stopped
+    # cap_drop ALL is intentionally OMITTED: node-exporter uses pid: host and
+    # read-only host mounts to gather metrics. It already runs as `nobody`.
+    security_opt:
+      - no-new-privileges:true
+    pid: host
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/rootfs:ro
+      # Textfile collector: batch jobs (backups) drop .prom files here and
+      # node-exporter exposes them as real metrics. This is what makes the
+      # BackupStale alert a true end-to-end check instead of dead config.
+      - ./data/node-exporter-textfile:/host/textfile:ro
+    command:
+      - '--path.procfs=/host/proc'
+      - '--path.sysfs=/host/sys'
+      - '--path.rootfs=/rootfs'
+      - '--collector.textfile.directory=/host/textfile'
+      - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+    expose:
+      - "9100"
+    # Consume the full body (-O /dev/null) rather than --spider: --spider closes
+    # the connection after headers, so node-exporter logs a burst of "broken
+    # pipe" errors mid metric-family write on every probe.
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "-O", "/dev/null", "http://localhost:9100/metrics"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.25"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks: [default]

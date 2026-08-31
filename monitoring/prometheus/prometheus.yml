@@ -1,0 +1,105 @@
+# monitoring/prometheus/prometheus.yml
+#
+# After editing:  curl -X POST http://127.0.0.1:9090/-/reload
+# (works because the container runs with --web.enable-lifecycle)
+
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+  scrape_timeout: 10s
+
+rule_files:
+  - "alerts.yml"
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: "prometheus"
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # Self-monitoring of the alerting pipeline. WITHOUT these jobs there is no
+  # `up` series for alertmanager or blackbox-exporter, which means the
+  # ServiceDown rule (expr: up == 0) silently DOES NOT COVER THEM. Prometheus
+  # cannot alert on the death of a target it never scrapes, and Alertmanager
+  # dying is the worst blind spot there is: every other alert stops being
+  # delivered while the dashboards stay green.
+  - job_name: "alertmanager"
+    static_configs:
+      - targets: ["alertmanager:9093"]
+
+  - job_name: "blackbox-exporter"
+    static_configs:
+      - targets: ["blackbox-exporter:9115"]
+
+  - job_name: "grafana"
+    static_configs:
+      - targets: ["grafana:3000"]
+
+  # Host metrics — CPU, memory, disk, AND the textfile collector that carries
+  # backup freshness timestamps (see backups/lib/metrics.sh).
+  - job_name: "node"
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  - job_name: "cadvisor"
+    static_configs:
+      - targets: ["cadvisor:8080"]
+
+  - job_name: "postgres"
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+
+  # Your application's own /metrics endpoint. If the app has none, this is the
+  # single highest-value thing to add: request rate, error rate, latency.
+  - job_name: "app"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["app:8080"]
+
+  # ---------------------------------------------------------------------
+  # Blackbox probes.
+  #
+  # Standard pattern: the scrape goes to blackbox-exporter:9115/probe with the
+  # REAL target passed as a URL param. The relabel block moves the target into
+  # __param_target, preserves it as `instance` (so alerts name the right
+  # thing), and rewrites __address__ to the exporter.
+  # ---------------------------------------------------------------------
+
+  # Internal service liveness — does NOT wait for user traffic.
+  - job_name: "app-blackbox"
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets: ["http://app:8080/health"]
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115
+
+  # TLS certificate expiry for every public hostname. Caddy auto-renews at ~30
+  # days; this fires at 14 as the safety net for renewal silently failing.
+  # Certs move on Let's Encrypt timescales — 5m scrapes are plenty.
+  - job_name: "blackbox-tls"
+    metrics_path: /probe
+    scrape_interval: 5m
+    params:
+      module: [http_tls]
+    static_configs:
+      - targets:
+          - "https://app.example.com"
+          - "https://grafana.example.com"
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox-exporter:9115

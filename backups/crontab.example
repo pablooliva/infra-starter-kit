@@ -1,0 +1,28 @@
+# backups/crontab.example — production schedule.
+# Install with:  crontab backups/crontab.example
+# The cron user must be the same user that runs docker commands.
+# Contains no secrets — safe to commit.
+#
+# MAILTO fires on any output to stdout/stderr. Piping through `tee -a` gives
+# you both a log file AND mail — but note that mail then arrives on SUCCESS
+# too. If you only want failure mail, drop the tee and let the script's own
+# exit code speak, or wrap it.
+
+MAILTO=ops@example.com
+SHELL=/bin/bash
+PATH=/usr/local/bin:/usr/bin:/bin
+
+PROJECT=/opt/docker/app
+
+# ---------------------------------------------------------------------------
+# Backups — staggered through the off-peak window. Off-host runs LAST so it
+# picks up everything the local jobs just wrote.
+# ---------------------------------------------------------------------------
+0 2 * * *  ${PROJECT}/backups/backup-postgres.sh 2>&1 | tee -a ${PROJECT}/backups/postgres-backup.log
+30 3 * * * ${PROJECT}/backups/backup-config.sh   2>&1 | tee -a ${PROJECT}/backups/config-backup.log
+0 4 * * *  ${PROJECT}/backups/backup-offhost.sh  2>&1 | tee -a ${PROJECT}/backups/offhost-backup.log
+
+# ---------------------------------------------------------------------------
+# Watchdog — independent of the Prometheus pipeline it is watching.
+# ---------------------------------------------------------------------------
+*/5 * * * * ${PROJECT}/backups/monitoring-watchdog.sh 2>&1 | tee -a ${PROJECT}/backups/watchdog.log

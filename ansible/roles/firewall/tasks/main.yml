@@ -1,0 +1,57 @@
+---
+- name: Install ufw
+  ansible.builtin.apt:
+    name: ufw
+    state: present
+
+- name: Default deny incoming
+  community.general.ufw:
+    direction: incoming
+    policy: deny
+
+# `limit`, not `allow`: ufw drops a source IP exceeding 6 connections in 30s.
+# Complements fail2ban, which reacts to failed AUTH attempts — this throttles
+# connection floods that never reach authentication at all.
+- name: Rate-limit SSH
+  community.general.ufw:
+    rule: limit
+    port: "{{ ssh_port | default(22) }}"
+    proto: tcp
+
+- name: Allow HTTP / HTTPS
+  community.general.ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+  loop:
+    - "80"
+    - "443"
+
+- name: Enable ufw
+  community.general.ufw:
+    state: enabled
+
+# ⚠️ Docker's port publishing writes its own iptables rules and can BYPASS ufw.
+# ufw is defence in depth only. The PRIMARY control is not publishing the port:
+# keep container ports on the docker network or bound to 127.0.0.1, and let the
+# edge proxy reach them by container name. Verify after `up`:
+#   docker ps --format '{{ "{{" }}.Names{{ "}}" }}\t{{ "{{" }}.Ports{{ "}}" }}' | grep -v '127.0.0.1'
+# Add a cloud-provider firewall (Hetzner/AWS SG) in front as the real backstop.
+
+# Turn the ufw-bypass warning above from a comment into an enforced check.
+- name: Detect containers publishing ports on all interfaces
+  ansible.builtin.shell:
+    cmd: >-
+      docker ps --format '{% raw %}{{.Names}} {{.Ports}}{% endraw %}' 2>/dev/null
+      | grep -E '0\.0\.0\.0:|:::' || true
+  register: exposed_ports
+  changed_when: false
+  failed_when: false
+
+- name: Warn about containers bypassing ufw via published ports
+  ansible.builtin.debug:
+    msg: >-
+      ⚠️ These containers publish on ALL interfaces and are NOT protected by ufw,
+      only by the cloud firewall: {{ exposed_ports.stdout_lines }}
+      Expected: only the edge proxy on 80/443.
+  when: exposed_ports.stdout | default('') | trim | length > 0

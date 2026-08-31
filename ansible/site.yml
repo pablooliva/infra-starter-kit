@@ -1,0 +1,19 @@
+---
+# Host provisioning & hardening.
+#
+# ⚠️ On an EXISTING host, never run this blind. Run role-by-role with --check
+# first. The `hardening` role writes an sshd drop-in with AllowUsers +
+# PasswordAuthentication no — if the admin accounts/keys are not already in
+# place, that single change is a hard SSH lockout. See docs/runbooks/host-bringup.md.
+#
+# There is deliberately NO `backups` role here. Backups are installed from
+# backups/crontab.example (see backups/README.md). Keeping a second, competing
+# backup mechanism in IaC is how you end up with two schedulers writing to the
+# same paths — the exact drift this kit exists to avoid.
+- name: Host provisioning & hardening
+  hosts: app
+  become: true
+  roles:
+    - hardening
+    - docker
+    - firewall

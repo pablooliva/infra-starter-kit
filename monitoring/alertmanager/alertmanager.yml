@@ -1,0 +1,79 @@
+# monitoring/alertmanager/alertmanager.yml
+#
+# The webhook URL is read from a FILE (webhook_url_file) mounted at
+# /etc/alertmanager/secrets/. The file is gitignored and created per host, so
+# this config stays committable with no secret in it. Create it with printf
+# (NOT echo) so no trailing newline sneaks into the URL:
+#   printf '%s' 'https://...' > monitoring/alertmanager/secrets/webhook-url
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: default
+  group_by: ['alertname', 'severity']
+  group_wait: 30s          # wait for related alerts before the first page
+  group_interval: 5m       # then batch new members of the group
+  repeat_interval: 4h      # re-page unresolved warnings every 4h
+  routes:
+    # Dead-man's switch. MUST BE FIRST: the Watchdog alert fires continuously by
+    # design, so if it fell through to `default` it would post every
+    # repeat_interval forever and train everyone to mute the channel — turning
+    # a safety feature into an outage risk.
+    #
+    # Ships pointing at `heartbeat`, a NULL receiver, so it is swallowed. To
+    # activate: create a check at an EXTERNAL heartbeat service set to alarm
+    # when pings STOP (period 5m, grace 15m), put its URL in
+    # secrets/heartbeat-url, and uncomment the receiver's webhook_configs.
+    - match:
+        alertname: Watchdog
+      receiver: heartbeat
+      group_wait: 0s
+      group_interval: 5m
+      repeat_interval: 5m
+
+    - match:
+        severity: critical
+      receiver: critical
+      repeat_interval: 1h  # criticals nag more often
+
+receivers:
+  # Microsoft Teams via a Power Automate workflow URL.
+  # NOTE: Power Automate Workflows ignore a plain {"text": ...} payload — an
+  # Adaptive Card is required. msteamsv2_configs handles that for you; a raw
+  # webhook_config would need you to build the card yourself.
+  - name: default
+    msteamsv2_configs:
+      - webhook_url_file: /etc/alertmanager/secrets/webhook-url
+        send_resolved: true
+
+  - name: critical
+    msteamsv2_configs:
+      - webhook_url_file: /etc/alertmanager/secrets/webhook-url
+        send_resolved: true
+
+  # Null receiver for the Watchdog dead-man's switch — no integrations, so the
+  # always-firing alert is swallowed rather than spamming. Uncomment once an
+  # external heartbeat check exists.
+  - name: heartbeat
+    # webhook_configs:
+    #   - url_file: /etc/alertmanager/secrets/heartbeat-url
+    #     send_resolved: false
+
+# Email alternative:
+#   - name: default
+#     email_configs:
+#       - to: 'ops@example.com'
+#         from: 'alertmanager@example.com'
+#         smarthost: 'smtp.example.com:587'
+#         auth_username: 'alertmanager@example.com'
+#         auth_password: '<smtp-password>'
+#         require_tls: true
+
+# Don't page about a warning for a service that is already critically down.
+inhibit_rules:
+  - source_match:
+      severity: critical
+    target_match:
+      severity: warning
+    equal: ['alertname']

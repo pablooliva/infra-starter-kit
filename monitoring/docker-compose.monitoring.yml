@@ -1,0 +1,224 @@
+# monitoring/docker-compose.monitoring.yml — Prometheus + Grafana + Alertmanager
+# + blackbox/exporters. A SEPARATE Compose project from the app, so restarting
+# or rebuilding the app never takes observability down with it.
+#
+# Usage: ../prod-mon.sh up -d
+#
+# ⚠️ SPOF: this runs on the same host as the app. If the host dies, so does
+# your alerting. Mitigate with an EXTERNAL uptime check (UptimeRobot, Better
+# Stack, a cron on another box) — that is the only signal that survives total
+# host loss. Treat it as required, not optional.
+#
+# Networks:
+#   monitoring — internal: Prometheus <-> exporters
+#   caddy_net  — so Caddy can serve Grafana, and blackbox can probe siblings
+#   app_default— the app stack's network, so exporters reach its databases
+name: monitoring
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.53.3
+    container_name: prometheus
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      # ⚠️ Bind the DIRECTORY, not individual files. A single-file bind mount
+      # latches onto the inode at container start, so a later `git pull` that
+      # atomically REPLACES the file (new inode) leaves the container reading
+      # the orphaned original — your config edit appears to do nothing.
+      # Directory mounts re-resolve entries on access.
+      # After editing: curl -X POST http://127.0.0.1:9090/-/reload
+      - ./prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--storage.tsdb.retention.time=30d'
+      - '--web.enable-lifecycle'          # enables the POST /-/reload above
+    ports:
+      - "127.0.0.1:9090:9090"             # loopback only; not internet-facing
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:9090/-/healthy"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits: { memory: 1G, cpus: "0.5" }
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    depends_on: [alertmanager]
+    networks: [monitoring, caddy_net, app_default]
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    container_name: alertmanager
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      # The webhook URL lives in a FILE in this dir (gitignored), referenced by
+      # webhook_url_file in alertmanager.yml — so the config itself stays
+      # committable with no secret in it.
+      - ./alertmanager/secrets:/etc/alertmanager/secrets:ro
+      - alertmanager_data:/alertmanager
+    command:
+      - '--config.file=/etc/alertmanager/alertmanager.yml'
+      - '--storage.path=/alertmanager'
+    ports:
+      - "127.0.0.1:9093:9093"
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:9093/-/healthy"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits: { memory: 256M, cpus: "0.25" }
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    networks: [monitoring]
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    container_name: grafana
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD not set — add to .env.prod}
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_SERVER_ROOT_URL=https://grafana.example.com
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    ports:
+      - "127.0.0.1:3000:3000"             # Caddy proxies it over caddy_net
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits: { memory: 512M, cpus: "0.5" }
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    depends_on: [prometheus]
+    networks: [monitoring, caddy_net]
+
+  # Per-container CPU/memory. Drives the ContainerMemoryHigh alert.
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    container_name: cadvisor
+    restart: unless-stopped
+    # Runs as root but owns the :ro host paths it reads, so owner-DAC works
+    # without CAP_DAC_OVERRIDE → cap_drop ALL is safe here.
+    #
+    # ⚠️ The commonly-copied cAdvisor recipe mounts /var/run, which exposes
+    # docker.sock — a container→host-root escape path, and usually the ONLY
+    # one in an otherwise hardened stack. It is omitted deliberately. You lose
+    # container NAME labels (metrics are keyed by cgroup id instead); the
+    # cgroup CPU/memory series are identical. Write your alerts against
+    # `id=~"/system.slice/docker-.*"` and accept the trade.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - /:/rootfs:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    expose:
+      - "8080"
+    deploy:
+      resources:
+        limits: { memory: 256M, cpus: "0.25" }
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    networks: [monitoring]
+
+  # Active, TRAFFIC-INDEPENDENT uptime probes + TLS expiry.
+  #
+  # This is the exporter teams skip and then regret. Metrics derived from
+  # request traffic only tell you a dependency is dead AFTER a user hits it —
+  # at 3am with no traffic, a dead service is indistinguishable from an idle
+  # one. Blackbox probes on a timer do not wait for a user.
+  blackbox-exporter:
+    image: prom/blackbox-exporter:v0.28.0
+    container_name: blackbox-exporter
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - ./blackbox:/etc/blackbox_exporter:ro   # directory mount — see note above
+    command:
+      - '--config.file=/etc/blackbox_exporter/blackbox.yml'
+    expose:
+      - "9115"
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:9115/-/healthy"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits: { memory: 128M, cpus: "0.25" }
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    # caddy_net reaches sibling stacks by name; public TLS probes use normal
+    # container internet egress.
+    networks: [monitoring, caddy_net]
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.16.0
+    container_name: postgres-exporter
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      # No insecure defaults — fail loudly if unset.
+      - DATA_SOURCE_NAME=postgresql://${POSTGRES_USER:?POSTGRES_USER not set}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD not set}@postgres:5432/${POSTGRES_DB:?POSTGRES_DB not set}?sslmode=disable
+    expose:
+      - "9187"
+    deploy:
+      resources:
+        limits: { memory: 256M, cpus: "0.25" }
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+    networks: [monitoring, app_default]
+
+volumes:
+  prometheus_data:
+  grafana_data:
+  alertmanager_data:
+
+networks:
+  monitoring:
+    driver: bridge
+  caddy_net:
+    external: true
+  # The app stack's default network, so exporters can reach its databases.
+  # The real name depends on the app's compose project name — check with
+  # `docker network ls` and override via APP_PROJECT_NETWORK in .env.prod.
+  app_default:
+    external: true
+    name: ${APP_PROJECT_NETWORK:-app_default}

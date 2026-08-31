@@ -1,0 +1,10 @@
+# Example per-host site block. COMMITTED (reviewable), but only ACTIVE on a host
+# whose gitignored caddy.env sets:
+#   EDGE_EXTRA_SITES=/etc/caddy/sites/staging.caddy
+staging.example.com {
+    import security_headers
+    import strip_cors
+    reverse_proxy app:8080 {
+        import proxy_headers
+    }
+}

@@ -1,0 +1,15 @@
+# Provisions the Prometheus datasource at Grafana startup so the stack is
+# reproducible from git — no click-ops.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 30s
+      httpMethod: POST

@@ -1,0 +1,37 @@
+# monitoring/blackbox/blackbox.yml — probe modules.
+# Prometheus picks a module per job via the `module` param.
+
+modules:
+  # Plain liveness: any 2xx passes.
+  http_2xx:
+    prober: http
+    timeout: 10s
+    http:
+      preferred_ip_protocol: ip4
+
+  # Readiness with body assertion. Many health endpoints return 200 with a
+  # body of {"status":"degraded"} when a dependency is down — a plain 2xx
+  # check would call that healthy. Assert on the body instead.
+  http_ready:
+    prober: http
+    timeout: 10s
+    http:
+      preferred_ip_protocol: ip4
+      fail_if_body_not_matches_regexp:
+        - '"status":"healthy"'
+
+  # Public HTTPS routes for cert-expiry monitoring.
+  # ⚠️ Routes behind edge basic-auth answer 401, and S3-style APIs answer 403.
+  # Both are HEALTHY for this purpose — the TLS handshake (and therefore
+  # probe_ssl_earliest_cert_expiry) happens regardless of the HTTP status. If
+  # you leave valid_status_codes at the default [2xx], every authed route
+  # reports down and you will learn to ignore the alert.
+  http_tls:
+    prober: http
+    timeout: 10s
+    http:
+      preferred_ip_protocol: ip4
+      valid_status_codes: [200, 401, 403]
+      fail_if_not_ssl: true
+      tls_config:
+        insecure_skip_verify: false

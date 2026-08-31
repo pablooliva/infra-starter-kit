@@ -1,0 +1,55 @@
+---
+- name: Install Docker prerequisites
+  ansible.builtin.apt:
+    name: [ca-certificates, curl]
+    state: present
+    update_cache: true
+
+- name: Create keyring dir
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Add Docker GPG key
+  ansible.builtin.get_url:
+    url: https://download.docker.com/linux/ubuntu/gpg
+    dest: /etc/apt/keyrings/docker.asc
+    mode: "0644"
+
+- name: Add Docker apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+    state: present
+
+- name: Install Docker Engine + compose plugin
+  ansible.builtin.apt:
+    name: [docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin]
+    state: present
+    update_cache: true
+
+- name: Configure Docker daemon (log rotation + live-restore + no-new-privileges)
+  ansible.builtin.copy:
+    dest: /etc/docker/daemon.json
+    mode: "0644"
+    # no-new-privileges: host-wide default so EVERY container starts with
+    # no_new_privs (blocks privilege gain via setuid/setgid binaries). Safe
+    # baseline — it does NOT block a root→non-root privilege DROP, so
+    # gosu/su-exec entrypoints still work. Applies to containers started
+    # AFTER this; recreate stacks to apply.
+    #
+    # live-restore keeps running containers alive across a daemon restart.
+    # Apply order for zero downtime: `systemctl reload docker` first (enables
+    # live-restore), THEN restart.
+    content: |
+      {
+        "log-driver": "json-file",
+        "log-opts": { "max-size": "10m", "max-file": "3" },
+        "live-restore": true,
+        "no-new-privileges": true
+      }
+  notify: restart docker
+
+# NOTE: admins are deliberately NOT added to the docker group. Membership is
+# root-equivalent (mount the host fs via a container) and would bypass the
+# sudo-only escalation model. Keep the docker group EMPTY; use `sudo docker`.

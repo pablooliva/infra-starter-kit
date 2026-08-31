@@ -1,0 +1,67 @@
+---
+# ---------------------------------------------------------------------------
+# Named admin accounts.
+#
+# Each logs in by SSH key only and escalates to root via sudo (password
+# required). Public keys are safe to commit. Root SSH key-login is kept as
+# break-glass (permit_root_login: prohibit-password).
+#
+# Admins are deliberately NOT added to the `docker` group: docker-group
+# membership is root-equivalent (a container can bind-mount /), which would
+# bypass the sudo-only escalation model entirely. Admins run `sudo docker`.
+#
+# uid == gid (private group). Pinned to the 110x range ON PURPOSE — see
+# service_users below.
+# ---------------------------------------------------------------------------
+admin_users: []
+#  - name: alice
+#    uid: 1100
+#    key: "ssh-ed25519 AAAA... alice@laptop"
+#  - name: bob
+#    uid: 1101
+#    key: "ssh-ed25519 AAAA... bob@laptop"
+
+# ---------------------------------------------------------------------------
+# Service identities for the hardened containers.
+#
+# Reserve the uid/gid the containers run as so it maps to a NAMED, no-login,
+# locked account. Two benefits: file ownership under /opt/docker reads as a
+# name rather than a bare number, and the id can never be handed to a human.
+#
+# ⚠️ uid 1000 is the FIRST uid a stock Ubuntu cloud image hands to a human.
+# If your containers run as 1000:1000 (very common), you MUST reserve it here
+# and keep humans off it — otherwise a new admin silently inherits ownership
+# of every container data directory.
+# ---------------------------------------------------------------------------
+service_users: []
+#  - name: appsvc
+#    uid: 1000
+#    comment: "container service identity uid 1000 (app/search/objectstore)"
+
+ssh_port: 22
+allow_password_auth: false
+permit_root_login: "prohibit-password"
+fail2ban_enabled: true
+unattended_upgrades_enabled: true
+
+# fail2ban jail. Installing the package and starting the service is NOT the same
+# as banning anything — the distro's default jail.conf varies by release and is
+# overwritten on package update. jail.local is explicit and survives upgrades.
+fail2ban_ssh_maxretry: 5
+fail2ban_ssh_findtime: 10m
+fail2ban_ssh_bantime: 1h
+fail2ban_persistent_bans: true
+
+# A downloaded kernel/libc security fix is not APPLIED until reboot. Without
+# this, a long-lived host silently accumulates patched-but-inactive packages
+# and never actually becomes patched. Schedule after your backup window.
+unattended_upgrades_auto_reboot: true
+unattended_upgrades_reboot_time: "04:30"
+unattended_upgrades_autoclean: true
+
+# Kernel/network hardening. rp_filter=1 is strict reverse-path filtering;
+# kptr_restrict=2 hides kernel pointers from all users.
+sysctl_hardening:
+  - { k: net.ipv4.conf.all.rp_filter, v: "1" }
+  - { k: net.ipv4.tcp_syncookies, v: "1" }
+  - { k: kernel.kptr_restrict, v: "2" }

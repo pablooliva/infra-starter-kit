@@ -1,0 +1,40 @@
+name: edge
+services:
+  caddy:
+    image: caddy:2-alpine
+    container_name: caddy
+    restart: unless-stopped
+    # SEC: block setuid privilege escalation and drop every Linux capability
+    # except NET_BIND_SERVICE — the one cap Caddy needs to bind :80/:443
+    # (ports < 1024). Caddy still runs as root so it can write ACME state to
+    # the caddy_data volume; the capability set is the meaningful reduction.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    ports:
+      - "80:80"
+      - "443:443"
+    # Basic-auth hashes etc. Real values live in caddy.env (gitignored).
+    # NOT named ".env": Compose auto-interpolates a project .env file and would
+    # mangle the bcrypt hashes' $-segments. A non-.env env_file is injected raw.
+    env_file: ./caddy.env
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./sites:/etc/caddy/sites:ro   # env-gated per-host site blocks
+      - caddy_data:/data              # ACME certs/account — DO NOT delete casually
+      - caddy_config:/config
+    networks: [caddy_net]
+volumes:
+  # caddy_data holds the Let's Encrypt account + issued certs. Deleting it
+  # forces re-issuance and can hit LE rate limits (5 certs per domain per week).
+  # When migrating hosts/projects, COPY this volume rather than re-issuing.
+  caddy_data:
+  caddy_config:
+networks:
+  caddy_net:
+    name: caddy_net
+    external: true   # shared with every app stack; create once:
+                     #   docker network create caddy_net
