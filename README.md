@@ -27,6 +27,9 @@ cluster. Everything here is portable to K8s later; nothing here requires it.
 ├── monitoring/       Prometheus, Grafana, Alertmanager, blackbox, exporters
 ├── backups/          backup scripts, freshness metrics, cron, watchdog
 ├── docs/runbooks/    host bring-up, secret rotation, DR, restart, guardrails
+├── docs/SERVICE.template.md   per-service owners, architecture, data inventory
+├── docs/policy-controls.md    what a control catalogue asks for vs. what is here
+├── scripts/          CIS benchmark + vulnerability scanning
 ├── prod.sh           app stack wrapper (compose merge + --env-file)
 ├── prod-mon.sh       monitoring stack wrapper (separate project)
 └── CHECKLIST.md      the tick-through list for a new deployment
@@ -58,6 +61,11 @@ cd edge && cp caddy.env.example caddy.env && docker compose up -d && cd ..
 
 # 5. Backups
 crontab backups/crontab.example
+
+# 6. Ownership + baseline (the part that is not YAML)
+cp docs/SERVICE.template.md SERVICE.md   # then actually fill it in
+sudo ./scripts/cis-bench.sh              # CIS Docker Engine benchmark
+./scripts/scan-images.sh                 # CVE + IaC scan
 ```
 
 Then work through `CHECKLIST.md`. The post-deploy verification section is the
@@ -88,6 +96,16 @@ part that catches the silent failures.
    `jail.conf` is overwritten on package upgrade and its defaults vary by release.
 10. **Security updates are not applied until reboot.** Without an auto-reboot
     policy the host accumulates patched-but-inactive packages indefinitely.
+11. **A pinned image is a frozen image.** Pinning is correct — and it means the
+    image stops getting patched. Track how far behind each pin has drifted, or
+    you will learn it from a CVE.
+12. **"No benchmark" quietly becomes "not hardened".** Incident-derived
+    hardening has excellent signal and unknown coverage: a topic you never
+    thought about looks identical to one you deliberately skipped. Run a named
+    baseline so the gaps are enumerable.
+13. **A deviation without a named owner is not an accepted risk, it is a hole.**
+    Single-VM deployments break several standard controls by construction. That
+    is fine and defensible — but only in writing.
 
 ## What is deliberately NOT here
 
@@ -97,3 +115,17 @@ part that catches the silent failures.
 - **No Helm charts / K8s manifests.** See "Why this shape".
 - **No CI config.** Add it — and make sure it runs on the branch you actually
   merge to, which is a surprisingly common miss.
+- **No log aggregation.** The monitoring stack is *availability* monitoring: it
+  answers "is it up?", never "what happened?". Container logs rotate at 10 MB
+  and are gone, so there is no forensic trail after an incident and no way to
+  alert on failed logins or admin access. Loki next to Prometheus is the
+  cheapest fix; until then, know that this is missing rather than assume the
+  17 alert rules cover it.
+- **No EDR, no pentest, no DMZ.** A single VM cannot have a real DMZ, and
+  `fail2ban` detects SSH brute force and nothing else — it is not endpoint
+  protection. These are legitimate deviations for this shape of deployment, but
+  they are only deviations once written down with a risk owner. See
+  `docs/policy-controls.md`.
+- **No identity provider.** Caddy basic auth is one shared factor on the public
+  internet, and Grafana's local admin is an identity outside your IdP that no
+  central monitoring ever sees.

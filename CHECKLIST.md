@@ -148,3 +148,49 @@ Copy into the project and tick through. Items marked **[V]** are *verifications*
       and embeddings can reconstruct deleted content)
 - [ ] Accepted risks listed explicitly with their mitigations
 - [ ] **[V]** CI runs on the branch you actually merge to
+- [ ] `SERVICE.md` created from `docs/SERVICE.template.md` and **filled in** —
+      named Process Owner, named technical owner, deputies for both
+
+## 8. Policy controls
+
+The corporate control catalogue your service is measured against asks for things
+configuration alone does not produce — ownership, evidence, and a cadence. See
+`docs/policy-controls.md` for the full map of what this kit does and does not
+cover.
+
+- [ ] **Roles named**, not assigned to a team. A team cannot be paged and cannot
+      sign off. Deputies defined for both roles.
+- [ ] **Data inventory written**, each data set classified (public / internal /
+      confidential / strictly confidential) with a location and a retention
+      period. Do this *before* deciding on encryption and backup scope — the
+      classification is what makes those decisions defensible.
+- [ ] Record of Processing Activity filed if any personal data is involved
+- [ ] **CIS benchmark run for the container platform**: `sudo ./scripts/cis-bench.sh`
+- [ ] OS and DB benchmark approach **decided and written down** (CIS-CAT needs a
+      paid membership; Lynis/OpenSCAP are near-equivalents but are not the CIS
+      benchmark — either is fine, silence is not)
+- [ ] **[V]** Every benchmark WARN either fixed or entered in the deviations
+      table with a justification and a named risk owner
+- [ ] Benchmark re-check scheduled — "after major changes and on a defined
+      cycle" means a calendar entry, not an intention
+- [ ] **Vulnerability scan run**: `./scripts/scan-images.sh`, and put on a schedule
+- [ ] **[V]** Scanner coverage matches the asset list in `SERVICE.md` — a scan
+      that misses an asset reports a clean bill of health for it
+- [ ] Remediation SLA per severity agreed, and re-scan kept as closure evidence
+- [ ] Pre-release scan (and, for an internet-facing service, a **penetration
+      test**) completed before go-live; critical/high fixed, then retested
+- [ ] Image staleness tracked — pinned means frozen; something must tell you how
+      far behind a pin has drifted before a CVE does
+- [ ] **Log aggregation + retention decided.** Availability monitoring answers
+      "is it up?", never "what happened?". Container logs rotate away, so with
+      no aggregation there is no post-incident forensics at all.
+- [ ] Security-event alerting: failed logins, admin-endpoint access, account
+      creation, guardrail bypass attempts
+- [ ] **[V]** Every admin surface is behind the central IdP — or its sign-in
+      logs are forwarded centrally. Edge basic auth and a local Grafana admin
+      are shared, single-factor identities outside your IdP that nobody can
+      deprovision per-person.
+- [ ] **Deviations table filled in** for everything not fully implemented:
+      control, what you do instead, why, compensating control, **named risk
+      owner**, review date. Missing any of the five makes it a hole rather than
+      an accepted risk.

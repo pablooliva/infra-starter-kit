@@ -22,6 +22,11 @@ ansible/inventory.ini
 __pycache__/
 .venv/
 
+# --- scan output ---------------------------------------------------------
+# CIS benchmark and CVE reports enumerate this host's weaknesses. Keep the
+# findings in your tracker, not in the repo.
+reports/
+
 # --- runtime data + backups ---------------------------------------------
 data/
 backups/*.log
